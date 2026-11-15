@@ -22,7 +22,7 @@
  * @module tests/privacy-scan.spec.ts
  */
 
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -257,6 +257,86 @@ describe("发布面：真 git 夹具（逐面钉死）", () => {
     const { code, out } = runMain(["--root", dir]);
     expect(code).toBe(0);
     expect(out).toContain("!! SKIP (loud)");
+  });
+});
+
+describe("事前模式（--text-file / --stdin）：发布前扫单个文本（#197，邻仓 #135 同款）", () => {
+  /** 事前模式不碰 git；--text-file 各态直接走 runMain（import 形态拿返回码与输出）。 */
+  const textFile = (name: string, content: string): string => {
+    const dir = mkdtempSync(join(tmpdir(), "privacy-text-mode-"));
+    fixtures.push(dir);
+    const file = join(dir, name);
+    writeFileSync(file, content, "utf8");
+    return file;
+  };
+  /** --stdin 用例走子进程实跑 CLI（import 形态读不到可注入的 stdin）。 */
+  const runStdin = (input: string) => {
+    const cli = join(REPO, "scripts", "privacy-scan.mjs");
+    return spawnSync(process.execPath, [cli, "--stdin"], { input, encoding: "utf8" });
+  };
+
+  it("F19a 干净正文 → exit 0（判据与仓扫同一份）", () => {
+    const { code, out } = runMain(["--text-file", textFile("clean.txt", "chore: placeholder note about <repo> setup\n")]);
+    expect(code).toBe(0);
+    expect(out).toContain("事前模式");
+    expect(out).toContain("干净");
+  });
+
+  it("F19b 脏正文（字面家目录 POSIX 形态）→ exit 1", () => {
+    const file = textFile("dirty.txt", `旧机副本 /home/` + `someone/dsh-src\n`);
+    const { code, out } = runMain(["--text-file", file]);
+    expect(code).toBe(1);
+    expect(out).toContain(KINDS.homePath);
+  });
+
+  it("F19c 命中输出整行打码（只报 面:行:类别，不回显 token 与行文）", () => {
+    const file = textFile("masked.txt", `旧机副本 /home/` + `someone/dsh-src\n`);
+    const { out } = runMain(["--text-file", file]);
+    expect(out).not.toContain("someone");
+    expect(out).not.toContain("dsh-src");
+  });
+
+  it("F19d 空文件 → exit 2 且报「输入为空」（响亮，不静默 0）", () => {
+    const { code, out } = runMain(["--text-file", textFile("empty.txt", "")]);
+    expect(code).toBe(2);
+    expect(out).toContain("输入为空");
+  });
+
+  it("F19e `--text-file` 缺路径参数 → exit 2（不静默回落仓扫）", () => {
+    const { code, out } = runMain(["--text-file"]);
+    expect(code).toBe(2);
+    expect(out).toContain("路径参数");
+  });
+
+  it("F19f `--text-file` 文件不存在 → exit 2（D47）", () => {
+    const file = join(tmpdir(), "privacy-text-mode-missing-does-not-exist.txt");
+    const { code, out } = runMain(["--text-file", file]);
+    expect(code).toBe(2);
+    expect(out).toContain("不存在");
+  });
+
+  it("F19g `--text-file` 与 `--stdin` 同给 → exit 2（歧义输入不静默任选其一）", () => {
+    const { code, out } = runMain(["--text-file", "whatever.txt", "--stdin"]);
+    expect(code).toBe(2);
+    expect(out).toContain("互斥");
+  });
+
+  it("F19h `--stdin` 干净正文 → exit 0", () => {
+    const r = runStdin("clean body\n");
+    expect(r.status).toBe(0);
+  });
+
+  it("F19i `--stdin` 脏正文 → exit 1 且打码", () => {
+    const r = runStdin(`path /home/` + `someone/x\n`);
+    expect(r.status).toBe(1);
+    expect(r.stdout).toContain(KINDS.homePath);
+    expect(r.stdout + r.stderr).not.toContain("someone");
+  });
+
+  it("F19j `--stdin` 空输入 → exit 2 且报「输入为空」（D47）", () => {
+    const r = runStdin("");
+    expect(r.status).toBe(2);
+    expect(r.stdout).toContain("输入为空");
   });
 });
 

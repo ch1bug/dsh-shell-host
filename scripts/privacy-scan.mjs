@@ -31,6 +31,11 @@
  * 用法：
  *   node scripts/privacy-scan.mjs [--root <dir>] [--no-history] [--gh] [--denylist <file>] [--verbose]
  *   exit 0 = 净；1 = 有命中；非 git 环境**响亮跳过**（不把缺环境装成通过）。
+ *   node scripts/privacy-scan.mjs --text-file <path>   # 事前模式：扫单个文本（拟提交信息 / 发布正文草稿）
+ *   node scripts/privacy-scan.mjs --stdin              # 事前模式：扫标准输入
+ *   事前模式不碰 git，判据与仓扫同一份；exit 2 = 输入空缺 / 用法错误（**响亮失败**，D47
+ *   —— 调用方拿 exit 0 当「内容门通过」，缺输入静默放行 = 门焊死在开位）。#197 自邻仓
+ *   #135 同款移植（commit-msg 钩子接线见 `.githooks/commit-msg`）。
  *
  * @module scripts/privacy-scan
  */
@@ -284,7 +289,74 @@ export function trackerItems() {
   ];
 }
 
-/** CLI 主体：`--root` / `--no-history` / `--gh` / `--denylist <file>` / `--verbose`。 */
+/**
+ * 事前模式输入面（#197，邻仓 #135 同款移植）：读出要扫的文本，或返回 null 走仓扫原路径。
+ * 缺输入 / 空输入**响亮失败**（D47：调用方拿 exit 0 当「内容门通过」，缺输入静默放行 =
+ * 门焊死在开位）。`--text-file` 与 `--stdin` 同给是歧义输入，不静默任选其一。
+ */
+function textModeInput(argv) {
+  const wantsFile = argv.includes("--text-file");
+  const wantsStdin = argv.includes("--stdin");
+  if (!wantsFile && !wantsStdin) return null;
+  if (wantsFile && wantsStdin) {
+    throw new Error("输入/用法错误：--text-file 与 --stdin 互斥（两个输入源同给是歧义输入，不静默任选其一）");
+  }
+  const arg = (name) => {
+    const i = argv.indexOf(name);
+    return i === -1 ? undefined : argv[i + 1];
+  };
+  if (wantsFile) {
+    const path = arg("--text-file");
+    if (path === undefined || String(path).startsWith("--")) {
+      throw new Error("输入/用法错误：--text-file 需要一个路径参数（缺输入 → 响亮失败，不静默回落到仓扫）");
+    }
+    if (!existsSync(path)) {
+      throw new Error(`输入/用法错误：--text-file 指向的文件不存在：${path}（缺输入 → 响亮失败，D47）`);
+    }
+    const text = readFileSync(path, "utf8");
+    if (text.trim() === "") {
+      throw new Error(`输入/用法错误：${path} 输入为空（空正文没有可核的内容，事前模式不得静默 exit 0，D47）`);
+    }
+    return text;
+  }
+  // --stdin：读全部标准输入；管道空 / 无内容 → 响亮失败。
+  const text = readFileSync(0, "utf8");
+  if (text.trim() === "") {
+    throw new Error("输入/用法错误：--stdin 输入为空（空正文没有可核的内容，事前模式不得静默 exit 0，D47）");
+  }
+  return text;
+}
+
+/**
+ * 事前模式的扫描与报告（#197）：**同一份判据**（调用方算好的 identityTokens +
+ * denylistTokens，判走 `scanText`——与仓扫共用一份实现，守卫不得手抄被测语义），
+ * 报告口径照仓扫 —— 只报 `面:位置:类别`，**不回显 token 与行文**（输出本身也是发布面）。
+ * 词表缺失照样 loud skip（与仓扫同判、同文案；两处文案同源措辞，改动须同步）。
+ */
+function runTextScan(text, tokens, terms, file, label) {
+  if (terms.length === 0) {
+    console.log(
+      `  !! SKIP (loud) — 词表缺失（${file}）：只跑了结构性规则与运行时身份，个人 token 未核对` +
+        `；每台机器一次性建词表见 docs/agents/privacy.md §2`,
+    );
+  }
+  const findings = scanText(text, tokens);
+  if (findings.length === 0) {
+    console.log(
+      `privacy-scan: ${label} 干净（事前模式；判据与仓扫同一份${terms.length === 0 ? "" : `; denylist ${String(terms.length)} 条`}）`,
+    );
+    return 0;
+  }
+  console.log(`privacy-scan: ${label} 命中 ${String(findings.length)} 处（发布面 —— 个人 / 本机环境串不出去）：`);
+  for (const f of findings) console.log(`  text:${String(f.line)} 命中${f.kind}`);
+  console.log(
+    "改法：家目录用 `~` / `%USERPROFILE%` / `$HOME`，检出与旧布局用 `<repo>` / `<sibling-repo>` / " +
+      "`<old-work>`（流程见 docs/agents/privacy.md）；确属必需才在该行内联 pii-allow 并写明理由。",
+  );
+  return 1;
+}
+
+/** CLI 主体：`--root` / `--no-history` / `--gh` / `--denylist <file>` / `--verbose` / `--text-file <path>` / `--stdin`。 */
 export function main(argv = [], root = process.cwd()) {
   const arg = (name) => {
     const i = argv.indexOf(name);
@@ -297,6 +369,19 @@ export function main(argv = [], root = process.cwd()) {
   const terms = denylistTokens(file);
   const tokens = [...identityTokens(), ...terms];
   if (verbose) console.log(`privacy-scan: denylist ${file}（${String(terms.length)} 条）`);
+
+  // 事前模式分流（#197，邻仓 #135 同款）：`--text-file` / `--stdin` 在 argv 上即走文本面，
+  // 不碰 git。输入/用法侧的失败在 textModeInput 里抛出，由下面的 catch 统一打成 exit 2
+  // 响亮失败（D47：缺输入静默放行 = 门焊死在开位）。
+  if (argv.includes("--text-file") || argv.includes("--stdin")) {
+    try {
+      const text = textModeInput(argv);
+      return runTextScan(text, tokens, terms, file, argv.includes("--stdin") ? "--stdin" : "--text-file");
+    } catch (error) {
+      console.log(`privacy-scan: ${String(error?.message ?? error).split("\n")[0]}`);
+      return 2;
+    }
+  }
 
   let scanned;
   try {

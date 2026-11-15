@@ -1,0 +1,72 @@
+#!/bin/sh
+# .githooks/commit-msg —— 拟提交信息的 privacy 事前门（#197，preset #192 同族移植）。
+#
+# 时序盲区（邻仓 #190/#191 两连击 + 本仓审计提交信息含本机 HOME 字面量未被任何门拦的
+# 侥幸案例）：git 在拿到拟提交消息**之前**跑 pre-commit —— 仓扫里的「拟提交消息」面
+# （COMMIT_EDITMSG）在那个窗口读到的还是**上一次**提交的旧内容；而全量 privacy-scan
+# 只挂在 pre-push lane（事后）。于是「提交信息含个人 / 本机环境串」双面皆净地漏过门禁，
+# 要到提交后才进扫描面。本钩子在 commit-msg 窗口对 **$1**（git 传入的拟提交信息文件）
+# 跑事前模式，把窗口补上 —— 「拟提交消息」从扫描面声明变成提交时的机制。
+#
+# 判据复用（票面 AC2）：本文件只**接线** —— 命中判据、打码、SKIP (loud) 形态全部复用
+# `node scripts/privacy-scan.mjs --text-file "$1"`（与仓扫同一份 scanText / identityTokens /
+# denylistTokens；scripts/privacy-scan.mjs 头注「守卫不得手抄被测语义」口径）。本文件不含
+# 任何命中形态的副本。
+#
+# exit 约定（privacy-scan 事前模式：0 = 净 / 1 = 有命中 / 2 = 输入空缺或用法错误）：
+#   0 → 放行；
+#   1 → 阻断并输出改法指引（占位符形态 / 行内 pii-allow）；
+#   2 → **同样阻断**并响亮说明（D47：事前模式的调用方拿 exit 0 当「内容门通过」，
+#       输入没核对成不得静默放行 —— 空信息 / 文件缺席不是"通过"）；
+#   其他非 0（门自身异常，如 node 崩溃）→ 一律阻断（fail closed）。命中与门故障同为
+#       exit 1 时，privacy-scan 的原始输出在场可分辨 —— 本钩子不解析输出（那是复制被测
+#       语义），按更保守的一侧处置。
+#
+# SKIP_HOOKS=1 —— 授权逃生门，语义不变（对本钩子同样生效；amend 自指红场景 = 设计内，
+# 配方：占位符化后 amend 收口，流程见 docs/agents/privacy.md）。
+[ -n "$SKIP_HOOKS" ] && { echo "commit-msg: SKIP_HOOKS 已设 —— 跳过 privacy-scan（拟提交信息未核对）"; exit 0; }
+
+# 判据脚本缺席 = 门失效：fail closed（缺席必响亮，D47；该文件是 tracked 文件，
+# 缺席说明检出不完整，不是常态）。
+if [ ! -f "scripts/privacy-scan.mjs" ]; then
+  echo "commit-msg: scripts/privacy-scan.mjs 缺失 —— privacy 门无法核对拟提交信息，阻断提交"
+  echo "  修复：恢复该文件（git checkout -- scripts/privacy-scan.mjs）；确要绕过则 SKIP_HOOKS=1 并明确知道自己在跳什么"
+  exit 1
+fi
+
+# 找 node：与 pre-commit 同一顺序（PATH → msys 常见位置）；缺工具链时响亮说明后放行
+# （本钩子无法核对，与 pre-commit「找不到 node 跳过守卫」同判；修复指令随输出给出）。
+NODE=$(command -v node 2>/dev/null)
+for c in "/c/Program Files/nodejs/node.exe" "/ucrt64/bin/node.exe" "/usr/bin/node"; do
+  [ -n "$NODE" ] && break
+  [ -x "$c" ] && NODE="$c"
+done
+if [ -z "$NODE" ]; then
+  echo "commit-msg: 找不到 node —— 跳过 privacy-scan（拟提交信息未核对，未经验证）"
+  echo "  修复：把 node 加进 PATH 后重试；确要跳过则 SKIP_HOOKS=1 并明确知道自己在跳什么"
+  exit 0
+fi
+# `node` 子进程的 PATH 上要能再找到 node（与 pre-commit 同一处理）。
+NODE_DIR=$(dirname "$NODE")
+case ":$PATH:" in
+  *":$NODE_DIR:"*) ;;
+  *) PATH="$NODE_DIR:$PATH"; export PATH ;;
+esac
+
+echo "commit-msg: privacy-scan --text-file（拟提交信息事前扫描，#197）"
+"$NODE" scripts/privacy-scan.mjs --text-file "$1"
+SCAN=$?
+if [ "$SCAN" -eq 0 ]; then
+  exit 0
+fi
+if [ "$SCAN" -eq 1 ]; then
+  echo "commit-msg: 拟提交信息命中个人 / 本机环境串 —— 提交被阻断（#197 事前门；打码读数见上）"
+  echo "  改法：改占位符（~ / \$HOME / %USERPROFILE% / <repo> / <user> / <DSH_HOME>）；"
+  echo "  确属必需时在该行内联 pii-allow 并写明理由（比 SKIP_HOOKS=1 细一档，例外留在提交信息里可 review）。"
+  echo "  流程与 amend 自指场景配方见 docs/agents/privacy.md。"
+  exit 1
+fi
+# 2 = 输入空缺 / 用法错误；其余 = 门自身异常。一律阻断，不静默放行（D47）。
+echo "commit-msg: privacy-scan exit $SCAN —— 拟提交信息未能核对（输入空缺 / 用法 / 门自身异常），阻断提交"
+echo "  原始报错见上方 privacy-scan 输出；流程文档 docs/agents/privacy.md。"
+exit 1
