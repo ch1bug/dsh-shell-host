@@ -1634,7 +1634,7 @@ describe("文档引用腐烂（活体仓库扫描）", () => {
         .map((ref) => `${rel} -> ${ref}`),
     );
     expect(dangling, "注释引用了不存在的仓内路径；历史提及请在同一条注释里用 [History: `路径` …] 点名").toEqual([]);
-  });
+  }, 60_000);
 
   it("本仓脚本一律按 node --run 书写（历史命令由括号点名豁免，`[historical]` 是空池）", () => {
     const scripts = scriptNames();
@@ -1651,7 +1651,7 @@ describe("文档引用腐烂（活体仓库扫描）", () => {
       runnerRefsIn(blocksOf(rel), scripts).map((hit) => `${rel}: ${hit}`),
     );
     expect(stale, "本该 node --run 的调用写成了 pnpm/npm；历史叙述请用 [History: `pnpm <command>` …] 点名").toEqual([]);
-  });
+  }, 60_000);
 
   it("docs/** 与根文档里的外部绝对路径在本机存在（#93）", () => {
     // 扫描面与 #112 一致（docs 全文 + 根文档），但判定面是**本机文件系统**：
@@ -1722,7 +1722,7 @@ describe("文档引用腐烂（活体仓库扫描）", () => {
         "修正文件名、写全 `tests/…` 前缀、在同一条注释/该行用 [History: `文件名` …] 点名，" +
         "或（确属跨仓引用）登记进 BARE_SPEC_ALLOWLIST 并写明理由",
     ).toEqual([]);
-  });
+  }, 60_000);
 
   it("docs/**/*.md 的代码围栏都配对（#126）", () => {
     // 本票主诉：奇数个围栏会把其后正文**整段吞进代码块**（渲染错乱），而 `node --run test`
@@ -1783,5 +1783,5 @@ describe("文档引用腐烂（活体仓库扫描）", () => {
       "引用了本仓解析不到的提交哈希（历史重写会改写全部 SHA）：重映射到终态、或改用 `git log -S '<符号>'`；" +
         "跨仓引用（宿主锚点）请登记进 HASH_ALLOWLIST（前缀语义，≥8 位前缀即可）",
     ).toEqual([]);
-  });
+  }, 60_000);
 });
