@@ -68,7 +68,7 @@ export interface RegistrationResult {
  * the command-line metacharacters a shell would interpret (both POSIX and
  * cmd.exe expansion sets: `?` `!` `^` `%`), and control characters. WHITESPACE
  * IS ALLOWED on purpose — legitimate Windows install paths contain spaces
- * ("C:\Program Files\..."), the spawn spec is an argv ARRAY (never a joined
+ * ("<install-root>\\tool.exe" 形态), the spawn spec is an argv ARRAY (never a joined
  * line), and `localLaunchCommand` quotes spaced paths at launch. An
  * "executable string with arguments" (`...exe --flag`) is caught by the
  * EXISTENCE probe instead: a path with an argument suffix is not a file.
