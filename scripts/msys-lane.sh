@@ -35,7 +35,7 @@ DEFAULT_SRC=$(cd "$SCRIPT_DIR/.." && pwd)
 SRC="${DSH_MSYS_SRC:-$DEFAULT_SRC}"
 
 # msys2 的家目录：**不要用 `$HOME`** —— msys 的 `HOME` 由 msys 自己设定，**不是** msys2 的家目录
-# （实测本机 `$HOME=/c/Cadence/SPB_Data`，而检出在 `/c/<msys 安装点>/home/<user>/…`）。
+# （实测本机 `$HOME=<本机 HOME——第三方盘数据目录，非 msys 家目录>`，而检出在 `/c/<msys 安装点>/home/<user>/…`）。
 # msys 安装点可从它自己的 `MSYSTEM_PREFIX`（如 `/ucrt64`）上推两级拿到 → `/c/<msys 安装点>`；
 # 拿不到时试两个通用安装点；用户目录名由 `cygpath $USERPROFILE` 推出。全程不写死本机路径。
 WINHOME_U=$(cygpath -u "${USERPROFILE:-}" 2>/dev/null || true)
