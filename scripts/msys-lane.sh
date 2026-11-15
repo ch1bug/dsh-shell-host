@@ -1,5 +1,5 @@
 #!/bin/bash
-# msys-lane.sh —— **msys 侧日常口径**：同步部署副本 → 重建副本构件 → 在副本上跑唯一检查入口 → 打读数汇总。
+# msys-lane.sh —— **msys 侧日常口径**：探同机并发（#198）→ 同步部署副本 → 重建副本构件 → 在副本上跑唯一检查入口 → 打读数汇总（红档带结构化失败明细，读数 JSON 时间戳留存）。
 #
 # 为什么存在：本仓有三条验证车道（见 docs/dev-environment.md §0.1.1）——
 #   ① Windows 侧权威树（`node --run test`，开发时最常跑）
@@ -25,6 +25,9 @@
 #   DSH_MSYS_SRC    权威树路径（默认 = 本脚本所在仓；仅用于「两树同提交」的前置校验）
 #
 # 退出码：0 = 全绿；非 0 = 前置检查失败（**响亮失败**，绝不把「没跑」当「没问题」）或套件红。
+#   例外（#198）：0 还有第三态 —— 并发闸命中 / 探测失败时整段 loud skip 也 exit 0（只 skip
+#   不阻断 push）。此时**本轮根本没跑**、没有读数，以输出里的点名文案为准（「同机并发检测到…」
+#   /「并发检测未能完成…」），下游不得把它当「全绿」表述。
 # 前置检查失败时不跑套件 —— 缺件问题在 msys 车道与产品缺陷是**不同归因**，先分清再跑。
 set -u
 
@@ -33,6 +36,45 @@ SELF="${BASH_SOURCE[0]:-$0}"
 SCRIPT_DIR=$(cd "$(dirname "$SELF")" && pwd)
 DEFAULT_SRC=$(cd "$SCRIPT_DIR/.." && pwd)
 SRC="${DSH_MSYS_SRC:-$DEFAULT_SRC}"
+
+# —— 同机并发测试进程检测（#198 AC1：负载敏感假红的 loud skip 闸）——
+# 票面 #198 实测链：同机并发重载套件（vitest / node --test 形态的进程）会压红环境敏感用例
+# （doc-references 超时已修 40487da；remote-sessions 在竞争复跑同样红过）——lane 此前无并发
+# 感知，读数被当真红。故主流程在跑套件**之前**先探：命中则整段 loud skip + exit 0（点名给
+# 推送人自行判断，只 skip 不阻断 push），无并发才照常全量。
+# 为什么用 PowerShell CIM 而不是 msys 的 ps：目标进程跑在 **Windows node** 下，msys 的 ps
+# 只看得到 msys 进程，结构性看不见目标 ——「看不见」会被读成「无并发」，正是要堵的假象。
+# 探测器自己缺席（powershell 不在 PATH / CIM 查询失败）≠ 无并发：返回 ERR，由调用方响亮
+# skip —— 绝不把「探不了」当「没有」（缺席必响亮）。
+# 本探测在 lane 自己启动 vitest **之前**执行（此刻本脚本还没跑任何套件），天然不含自身，
+# 无需排除自身进程。
+# DSH_LANE_PROC_PROBE：探测命令注入口（**测试专用**；默认为空 = 真 PowerShell CIM 探测；
+# 注入值按 `bash -c` 执行、须输出一个非负整数）。普通使用不要设它。
+detect_concurrent_tests() {
+  command -v powershell.exe >/dev/null 2>&1 || { echo "ERR"; return; }
+  local out
+  if [ -n "${DSH_LANE_PROC_PROBE:-}" ]; then
+    out=$(bash -c "$DSH_LANE_PROC_PROBE" 2>/dev/null) || { echo "ERR"; return; }
+  else
+    out=$(powershell.exe -NoProfile -NonInteractive -Command "Get-CimInstance Win32_Process -ErrorAction Stop | Where-Object { \$_.Name -eq 'node.exe' -and \$_.CommandLine -match 'vitest|--test' } | Measure-Object | Select-Object -ExpandProperty Count" 2>/dev/null) || { echo "ERR"; return; }
+  fi
+  out=$(printf '%s' "$out" | tr -d '[:space:]')
+  case "$out" in
+    ""|*[!0-9]*) echo "ERR" ;;
+    *) echo "$out" ;;
+  esac
+}
+
+# —— #198 AC4 脚本自检入口：只跑并发检测并打结果、exit 0，不跑车道 ——
+# 供 tests/msys-lane.spec.ts 行为级驱动（含 DSH_LANE_PROC_PROBE 注入的三分支）。
+if [ "${1:-}" = "--check-concurrency" ]; then
+  n=$(detect_concurrent_tests)
+  case "$n" in
+    ERR) echo "msys-lane: 并发检测未能完成（探测器缺席或查询失败）——无法证明无并发"; exit 0 ;;
+    0)   echo "msys-lane: 并发检测：同机无测试进程（vitest / node --test 形态）"; exit 0 ;;
+    *)   echo "msys-lane: 同机并发检测到 $n 个测试进程（vitest / node --test 形态）"; exit 0 ;;
+  esac
+fi
 
 # msys2 的家目录：**不要用 `$HOME`** —— msys 的 `HOME` 由 msys 自己设定，**不是** msys2 的家目录
 # （实测本机 `$HOME=<本机 HOME——第三方盘数据目录，非 msys 家目录>`，而检出在 `/c/<msys 安装点>/home/<user>/…`）。
@@ -69,18 +111,36 @@ while [ $# -gt 0 ]; do
     --lane) LANE="${2:-}"; [ -n "$LANE" ] || { echo "msys-lane: --lane 需要一个值（unit / machine）" >&2; exit 2; }; shift 2 ;;
     --no-sync) DO_SYNC=0; shift ;;
     --no-live) NO_LIVE=1; shift ;;
-    -h|--help) echo "用法：bash scripts/msys-lane.sh [--lane unit|machine] [--no-sync] [--no-live]
+    -h|--help) echo "用法：bash scripts/msys-lane.sh [--lane unit|machine] [--no-sync] [--no-live] [--check-concurrency]
   在 msys bash 里跑：同步部署副本 → 跑唯一检查入口 → 打读数汇总。
   --lane      只跑一个车道（迭代口径；默认全量 = 验收口径）
   --no-sync   不碰同步，只验当前副本提交
   --no-live   排除真实层（e2e-real-llm；外部端点偶发 TRANSPORT，会假红）——**日常推送口径**
-  覆盖：DSH_MSYS_COPY（副本路径，默认在 msys2 家目录下按名找）、DSH_MSYS_SRC（权威树，默认本仓）"; exit 0 ;;
+  --check-concurrency   只跑同机并发检测并打结果（脚本自检，#198），不跑车道
+  覆盖：DSH_MSYS_COPY（副本路径，默认在 msys2 家目录下按名找）、DSH_MSYS_SRC（权威树，默认本仓）；DSH_LANE_PROC_PROBE 为并发探测命令注入口（测试专用）"; exit 0 ;;
     *) echo "msys-lane: 未知参数：$1（见 --help）" >&2; exit 2 ;;
   esac
 done
 
 fail() { echo "msys-lane: FAIL — $1" >&2; exit 1; }
 step() { echo "msys-lane: $1"; }
+
+# —— 0-. 同机并发检测（#198 AC1）：跑套件前先探负载敏感假红的温床 ——
+# 命中 → 整段 loud skip + exit 0（不静默跑出假红；点名文案给推送人自行判断——票面边界：
+# 只 loud skip 不阻断 push）。探测失败（ERR）同样 loud skip：绝不在「无法证明无并发」时照常跑。
+# skip 发生在同步/构建/套件之前 —— 不跑就不留读数，读数只该在无并发时产生。
+CONC=$(detect_concurrent_tests)
+case "$CONC" in
+  ERR)
+    step "并发检测未能完成（探测器缺席或查询失败）——无法证明无并发，本轮 loud skip：lane 读数仅参考"
+    exit 0 ;;
+  0)
+    step "并发检测：同机无测试进程 —— 照常跑" ;;
+  *)
+    step "同机并发检测到 $CONC 个测试进程（vitest / node --test 形态），lane 读数仅参考 —— 本轮 loud skip"
+    step "      （不静默跑出负载敏感假红；等并发退去重跑 lane 可得真读数）"
+    exit 0 ;;
+esac
 
 # 工作树是否干净。**行尾口径很关键**：msys git 若没读到 `core.autocrlf=true`，会把 Windows
 # 检出（worktree 是 CRLF、index 是 LF）整棵树判成 modified（本机实测 117 处）；那**不是**
@@ -218,7 +278,14 @@ fi
 #     json reporter 不记 console（`#133`）。机制 / 取舍 / 代价的单一来源：docs/dev-environment.md §0.1.1。
 #     （汇总两行**不走**它：msys 下 reporter 会给那两行上 ANSI 色码，`^ *Test Files` 锚不到 ⇒
 #     照旧由下面的 JSON 兜底给出稳定的同形汇总。）
-JSON_OUT="dsh-lane-results.json"
+# 读数 JSON 写**时间戳名**且**保留**（#198 AC3）：此前即写即删，红档归因被迫全量复跑
+# （票面实测：每次 ~12 分钟）。留存位置 = 副本 .scratch/ —— .gitignore 的 `.scratch/` 条目
+# 全层级覆盖，不脏副本工作树（否则下次 lane 的 tree_status 会红）。不自动清理：按时间戳
+# 累积，可手工删旧的（建议定期清理）。**敏感面提示**：留存件含套件输出的同款敏感面
+# （可能含一次性 token / 本机绝对路径，与红档原文段同源），外传前先脱敏。
+TS=$(date +%Y%m%d-%H%M%S)
+mkdir -p "$COPY/.scratch"
+JSON_OUT=".scratch/dsh-lane-results-$TS.json"
 if [ -n "$LANE" ]; then
   runner=(node node_modules/vitest/vitest.mjs run --project "$LANE")
   [ "$NO_LIVE" = 1 ] && runner+=(--exclude "$LIVE_SPEC")
@@ -226,9 +293,10 @@ else
   runner=(node node_modules/vitest/vitest.mjs run)
   [ "$NO_LIVE" = 1 ] && runner+=(--exclude "$LIVE_SPEC")
 fi
-(cd "$COPY" && rm -f "$JSON_OUT" && "${runner[@]}" --reporter=json --reporter=default --outputFile="$JSON_OUT") >"$log" 2>&1
+(cd "$COPY" && "${runner[@]}" --reporter=json --reporter=default --outputFile="$JSON_OUT") >"$log" 2>&1
 rc=$?
-trap 'rm -f "$log" "$typeslog" "$buildlog"; [ -n "${COPY:-}" ] && rm -f "$COPY/$JSON_OUT"' EXIT
+# JSON 按时间戳名留存、不在此处清理（#198 AC3）；buildlog/typeslog/log 仍是 mktemp 临时件，随退出删。
+trap 'rm -f "$log" "$typeslog" "$buildlog"' EXIT
 
 # —— 6. 读数汇总：逐文件四态 + loud skip 原文 + 汇总行（**绿红都收**）——
 echo ""
@@ -308,7 +376,7 @@ if [ -z "$files_line" ] && [ -f "$JSON_OUT_PATH" ]; then
   files_line=$(printf '%s\n' "$summary_lines" | sed -n '1p')
   tests_line=$(printf '%s\n' "$summary_lines" | sed -n '2p')
 fi
-[ -f "$JSON_OUT_PATH" ] && rm -f "$JSON_OUT_PATH"
+step "读数 JSON 留存：$JSON_OUT_PATH（#198：即写即删改为时间戳留存，归因不再依赖即时快照）"
 echo "  ---"
 echo "  typecheck=ok（副本 $copy_short）  ·  loud skip 行数：$loud"
 # 逐档归因：只列**确实打了 loud** 的档（票面「影响」要的就是"哪一档"，不是只有总数）。
@@ -322,12 +390,41 @@ echo "       vitest 级跳过，**与 loud 不是一回事** —— loud 是用�
 echo "  exit=$rc"
 if [ "$rc" != 0 ]; then
   echo ""
+  echo "--- 失败明细（结构化提取，#198 AC2）---"
+  echo "  （FAIL 行 + 各失败断言首行 —— 票面实测「末 40 行」窗口两次截掉断言明细；"
+  echo "   JSON 留存后红档时它必在场，明细直接从 testResults/assertionResults 提取，"
+  echo "   不再只靠末 40 行窗口 —— 那段原文仍保留在下面作兜底）"
+  echo "  （提醒：明细含 failureMessages 原文，可能有一次性 token / 本机绝对路径 —— 外贴前先脱敏；"
+  echo "        留存 JSON 是持久文件，同款敏感面在 .scratch/ 按时间戳累积 —— 外传前脱敏、定期手工清理）"
+  detail=$(node -e '
+    const fs = require("node:fs");
+    let report;
+    try { report = JSON.parse(fs.readFileSync(process.argv[1], "utf8")); } catch { process.exit(0); }
+    const out = [];
+    for (const f of report.testResults ?? []) {
+      const rel = String(f.name ?? "").replace(/\\/gu, "/").replace(/^.*?\/tests\//u, "tests/");
+      for (const a of f.assertionResults ?? []) {
+        if (a.status !== "failed") continue;
+        out.push(`FAIL ${rel} > ${a.fullName ?? a.title ?? "(无名)"}`);
+        const m0 = (a.failureMessages ?? [])[0] ?? "";
+        const first = m0.split("\n").map((s) => s.trim()).find(Boolean) ?? "(failureMessages 为空)";
+        out.push(`    ↳ ${first}`);
+      }
+    }
+    process.stdout.write(out.join("\n"));
+  ' "$JSON_OUT_PATH" 2>/dev/null || true)
+  if [ -n "$detail" ]; then
+    printf '%s\n' "$detail" | sed 's/^/  /'
+  else
+    echo "  （JSON 里没有断言级失败明细可提取 —— 可能 JSON 没写成、或失败在文件/套件级；现场以下面末 40 行为准）"
+  fi
+  echo ""
   echo "--- 红档原文（末 40 行）---"
   # 隐私提醒：这一步把**控制台**原文打出来（#133 之后才有控制台可打），而 e2e 的打点里含
   # 一次性引导 URL（token）与本机绝对路径 —— 贴进 issue / 聊天前先脱敏（docs/agents/privacy.md）。
   echo "  （提醒：以下原文含控制台输出，可能有一次性 token / 本机绝对路径 —— 外贴前先脱敏）"
   tail -40 "$log" | sed 's/^/  /'
-  fail "套件红（exit $rc）—— 完整输出见上面末 40 行"
+  fail "套件红（exit $rc）—— 结构化失败明细见上，完整输出见末 40 行"
 fi
 step "全绿 ✅（读数口径见上；验收依据 docs/agents/TESTING.md，含 loud skip 的档看逐档归因与 loud 行数）"
 exit 0
